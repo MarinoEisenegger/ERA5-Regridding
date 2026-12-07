@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Modification Notice
+# This file has been modified to be able to select a subset of the data.
+# ==============================================================================
 r"""Run WeatherBench 2 regridding pipeline.
 
 Only rectilinear grids (one dimensional lat/lon coordinates) on the input Zarr
@@ -41,14 +44,13 @@ Example Usage:
     --job_name=regrid-$USER
   ```
 """
+import os
 
-from absl import app
-from absl import flags
 import apache_beam as beam
 import numpy as np
-from weatherbench2 import flag_utils
-from weatherbench2 import regridding
 import xarray_beam
+from absl import app, flags
+from weatherbench2 import flag_utils, regridding
 
 INPUT_PATH = flags.DEFINE_string('input_path', None, help='zarr inputs')
 OUTPUT_PATH = flags.DEFINE_string('output_path', None, help='zarr outputs')
@@ -100,6 +102,31 @@ RUNNER = flags.DEFINE_string('runner', None, 'beam.runners.Runner')
 def main(argv):
   source_ds, input_chunks = xarray_beam.open_zarr(INPUT_PATH.value)
 
+  # Select variables, levels, time range and time stride
+  vars_env = os.environ.get('VARIABLES')
+  if vars_env:
+    requested_vars = [v.strip() for v in vars_env.split(',') if v.strip()]
+    missing_vars = [v for v in requested_vars if v not in source_ds]
+    if missing_vars:
+      raise ValueError(f'Variables not found in dataset: {missing_vars}')
+    source_ds = source_ds[requested_vars]
+
+  levels_env = os.environ.get('LEVELS')
+  requested_levels = None
+  if levels_env and 'level' in source_ds.dims:
+    level_dtype = source_ds.coords['level'].dtype
+    requested_levels = [
+        level_dtype.type(val.strip()) for val in levels_env.split(',') if val.strip()
+    ]
+    source_ds = source_ds.sel(level=requested_levels)
+
+  source_ds = source_ds.sel(
+      time=slice(os.environ.get('TIME_START'), os.environ.get('TIME_END'))
+  )
+  source_ds = source_ds.isel(
+      time=slice(None, None, int(os.environ.get('TIME_STRIDE', 1)))
+  )
+
   # Rename latitude/longitude names
   renames = {
       LONGITUDE_NAME.value: 'longitude',
@@ -107,6 +134,7 @@ def main(argv):
   }
   source_ds = source_ds.rename(renames)
   input_chunks = {renames.get(k, k): v for k, v in input_chunks.items()}
+  input_chunks = {k: v for k, v in input_chunks.items() if k in source_ds.dims}
 
   # Lat/lon must be single chunk for regridding.
   input_chunks['longitude'] = -1
@@ -143,7 +171,10 @@ def main(argv):
   itemsize = max(var.dtype.itemsize for var in template.values())
 
   output_chunks = input_chunks.copy()
+  if requested_levels is not None:
+    output_chunks['level'] = len(requested_levels)
   output_chunks.update(OUTPUT_CHUNKS.value)
+  output_chunks['time'] = min(output_chunks['time'], source_ds.sizes['time'])
   print('OUTPUT_CHUNKS:', repr(output_chunks))
 
   with beam.Pipeline(runner=RUNNER.value, argv=argv) as root:
