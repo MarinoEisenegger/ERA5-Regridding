@@ -45,9 +45,12 @@ log = logging.getLogger("build_era5")
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
-WORKDIR = Path("/capstor/store/cscs/swissai/ab016/meisenegger/era5_data_handling")
+WORKDIR = Path("/capstor/store/cscs/swissai/ab016/meisenegger/ERA5-Regridding")
 REGRID_SCRIPT = WORKDIR / "regrid.py"
 LOG_DIR = WORKDIR / "logs"
+
+SST_VAR = "sea_surface_temperature"
+MASK_CHECK_STRIDE = 1          # sanity-check that the old store's SST NaN mask is static
 
 # Old 6-hourly store (1979-2022): source of static fields, attributes, the
 # coordinate labels, and the one precipitation field we cannot compute.
@@ -100,6 +103,7 @@ class RegridJob:
     levels: tuple[int, ...] | None
     num_threads: int    # regrid.py --num_threads (parallel chunk I/O)
     omp_threads: int    # OMP_NUM_THREADS for the subprocess
+    method: str = "conservative"   # NEW    
 
 
 def build_state_jobs(scratch: Path) -> list[RegridJob]:
@@ -156,9 +160,11 @@ def run_regrid_job(job: RegridJob) -> None:
     if job.levels is not None:
         env["LEVELS"] = ",".join(str(level) for level in job.levels)
 
+    regrid_args = [a for a in REGRID_ARGS if not a.startswith("--regridding_method")]
+    regrid_args.append(f"--regridding_method={job.method}")
     cmd = [sys.executable, str(REGRID_SCRIPT),
            f"--input_path={job.input_path}", f"--output_path={tmp_path}",
-           f"--num_threads={job.num_threads}", *REGRID_ARGS]
+           f"--num_threads={job.num_threads}", *regrid_args]
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_file = LOG_DIR / f"{job.name}.log"
@@ -236,6 +242,48 @@ def accumulate_precip_6h(precip_jobs: list[RegridJob], times_6h: xr.DataArray,
     return acc6.transpose(*hourly.dims).astype("float32")
 
 
+def sst_valid_mask(ref: xr.Dataset) -> xr.DataArray:
+    """Boolean (lat, lon) mask, True where the old store has valid SST.
+
+    The old store's mask is static over 1979-2022 (it was checked on a sample of
+    timesteps). We take it from the first step and verify it on a strided sample,
+    so a change in the mask is noticed instead of silently ignored.
+    """
+    sst = ref["sea_surface_temperature"]
+    idx = np.unique(np.linspace(0, sst.sizes["time"] - 1, 50).astype(int))
+    isn = sst.isel(time=idx).isnull()
+    first = isn.isel(time=0)
+    n_diff = int((isn != first).any(("latitude", "longitude")).sum())
+    if n_diff:
+        raise ValueError(f"SST NaN mask of the reference store is not static "
+                         f"({n_diff} sampled timesteps differ from the first one)")
+    return (~first).load()          # True = valid ocean point
+
+
+def apply_sst_mask(ds: xr.Dataset, ref: xr.Dataset) -> xr.Dataset:
+    """Set SST to NaN wherever the reference store's SST is NaN.
+
+    The regridder skips NaNs, so coastal cells get a value from their valid ocean
+    sub-cells. The old store propagates NaNs instead, so we copy its mask to stay
+    consistent. Requires ds to already use the reference's lat/lon labels
+    (see snap_horizontal_coords), otherwise where() would align on slightly
+    different labels and silently produce all-NaN.
+    """
+    mask = sst_valid_mask(ref)
+
+    # cells that the regridder left NaN but the reference considers valid -> must not happen
+    first = ds[SST_VAR].isel(time=0).load()
+    n_missing = int((first.isnull() & mask).sum())
+    if n_missing:
+        raise ValueError(f"{n_missing} cells are valid in the reference SST but NaN after regridding")
+    log.info("SST mask: masking %d extra coastal/lake cells", int((first.notnull() & ~mask).sum()))
+
+    attrs = dict(ds[SST_VAR].attrs)
+    ds[SST_VAR] = ds[SST_VAR].where(mask)    # keeps dim order and dtype of ds[SST_VAR]
+    ds[SST_VAR].attrs = attrs
+    return ds
+
+
 def assemble_dataset(state_jobs: list[RegridJob], precip_jobs: list[RegridJob],
                      ref: xr.Dataset) -> xr.Dataset:
     # 1. state variables
@@ -260,6 +308,9 @@ def assemble_dataset(state_jobs: list[RegridJob], precip_jobs: list[RegridJob],
         if "time" not in da.dims:
             ds[name] = da.drop_encoding().compute()
             ds[name].attrs = dict(da.attrs)
+ 
+    # 3b. SST: apply the NaN mask of the old store
+    ds = apply_sst_mask(ds, ref)
 
     # 4. 6-hourly precipitation
     ds[PRECIP_6H_VAR] = accumulate_precip_6h(precip_jobs, ds.time, ref)
@@ -318,6 +369,13 @@ def verify_store(path: Path, ref: xr.Dataset) -> None:
         arr = group[name]
         log.info("%s: shape=%s chunks=%s shards=%s", name, arr.shape, arr.chunks,
                  getattr(arr, "shards", None))
+
+    # SST NaN pattern must equal the reference mask at every timestep
+    mask = sst_valid_mask(ref)
+    n_bad = int((store[SST_VAR].notnull() != mask).sum())
+    if n_bad:
+        raise RuntimeError(f"{SST_VAR}: {n_bad} (time, lat, lon) points differ from the reference mask")
+    log.info("%s NaN mask matches the reference at all timesteps", SST_VAR)        
 
 
 # --------------------------------------------------------------------------- #

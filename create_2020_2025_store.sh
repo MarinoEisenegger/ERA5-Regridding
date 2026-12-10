@@ -11,7 +11,7 @@
 
 set -euo pipefail
 
-WORKDIR=/capstor/store/cscs/swissai/ab016/meisenegger/era5_data_handling
+WORKDIR=/capstor/store/cscs/swissai/ab016/meisenegger/ERA5-Regridding
 OUTPUT=${WORKDIR}/regridded_data/era5_1.5deg_2020_2025.zarr
 
 source "${WORKDIR}/.venv/bin/activate"
